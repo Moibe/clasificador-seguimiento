@@ -1,0 +1,21 @@
+# Fotos de documentos y lo que sale de ellas: nunca al repo, que es público.
+/muestras/
+/resultados/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.heic
+*.heif
+*.pdf
+
+# Credenciales
+.env
+*-sa.json
+*_sa.json
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]

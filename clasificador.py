@@ -1,0 +1,300 @@
+"""Qué documentos hay en una foto.
+
+Quien hace el trámite pone sus documentos sobre una mesa y les toma UNA foto. Aquí
+se le manda esa foto a Gemini (Vertex AI) y regresa la lista: un elemento por cada
+documento que se ve, con su tipo y el recuadro donde está.
+
+No se usa un clasificador de Document AI porque le pone una sola etiqueta a todo el
+archivo, y aquí vienen varios documentos en la misma imagen.
+
+Las etiquetas y sus descripciones (`TIPOS`) SON el clasificador: si confunde dos
+documentos, lo primero que hay que revisar es cómo están descritos.
+"""
+import base64
+import io
+import json
+import os
+import threading
+import time
+from typing import Any, NamedTuple
+
+import httpx
+from dotenv import load_dotenv
+from google.auth import default
+from google.auth.transport.requests import Request
+from PIL import Image, ImageOps
+from pillow_heif import register_heif_opener
+
+load_dotenv()
+register_heif_opener()  # las fotos de iPhone llegan en HEIC
+
+# Los nombres de modelo caducan rápido, por eso se puede cambiar desde el .env.
+MODELO = os.getenv("GEMINI_MODELO", "gemini-3.5-flash-lite")
+REGION = os.getenv("GEMINI_REGION", "global")
+
+LADO_MAXIMO = 2400
+TIMEOUT_S = 60
+# Entre un intento y otro, cuando Google está saturado o falla la red.
+PAUSAS_REINTENTO_S = (1.0, 3.0)
+# Holgado a propósito: el modelo razona antes de contestar y eso cuenta contra el tope.
+MAX_TOKENS_SALIDA = 8192
+
+
+class Tipo(NamedTuple):
+    nombre: str
+    descripcion: str
+
+
+OTRO = "otro"
+
+TIPOS: dict[str, Tipo] = {
+    "acta_nacimiento": Tipo(
+        "Acta de nacimiento",
+        "Acta del Registro Civil que certifica un nacimiento. Se titula ACTA DE NACIMIENTO y trae los datos de la "
+        "persona registrada y los de sus padres. Puede ser el formato actual impreso o uno antiguo, a máquina o a mano.",
+    ),
+    "acta_defuncion": Tipo(
+        "Acta de defunción",
+        "Acta del Registro Civil que certifica una muerte. Se titula ACTA DE DEFUNCIÓN y se parece mucho a un acta de "
+        "nacimiento, pero trae los datos de la persona fallecida y los de la defunción. Puede mencionar el número del "
+        "certificado de defunción o al médico que lo firmó, y sigue siendo el acta.",
+    ),
+    "certificado_defuncion": Tipo(
+        "Certificado de defunción",
+        "Formato de la Secretaría de Salud que llena el médico que certifica la muerte. Se titula CERTIFICADO DE "
+        "DEFUNCIÓN y es una hoja con muchas casillas y secciones numeradas: del fallecido, de la defunción, las causas "
+        "y el médico que certifica. No lo emite el Registro Civil.",
+    ),
+    "formato_reclamacion": Tipo(
+        "Formato de reclamación",
+        "Formulario de una aseguradora con el que el beneficiario pide que le paguen un seguro o un apoyo porque el "
+        "asegurado falleció: habla de reclamación, de siniestro o de solicitud de pago. No lo son los demás papeles del "
+        "seguro, como la póliza o los que se firman al contratarlo.",
+    ),
+    "caratula_bancaria": Tipo(
+        "Carátula bancaria",
+        "Carátula del estado de cuenta o del contrato de una cuenta de banco. Lleva el nombre o logotipo del banco, el "
+        "titular, el número de cuenta y la CLABE interbancaria de 18 dígitos. No lo son los demás papeles del banco, "
+        "como la tarjeta, el comprobante de una transferencia o un contrato de crédito.",
+    ),
+    "credencial_elector": Tipo(
+        "Credencial de elector (INE/IFE)",
+        "Tarjeta del Instituto Nacional Electoral (INE) o del antiguo IFE. Dice CREDENCIAL PARA VOTAR y trae la "
+        "fotografía, la clave de elector y la CURP; en el reverso, tres renglones de lectura mecánica que empiezan con "
+        "IDMEX.",
+    ),
+    "constancia_padron": Tipo(
+        "Constancia de inscripción al padrón electoral",
+        "Hoja de papel, no tarjeta, en la que el INE hace constar que una persona está inscrita en el padrón electoral.",
+    ),
+    "pasaporte": Tipo(
+        "Pasaporte",
+        "Pasaporte de cualquier país, cerrado o abierto en la hoja de datos. Dice PASAPORTE o PASSPORT; la hoja de "
+        "datos trae la fotografía y dos renglones de lectura mecánica que empiezan con la letra P.",
+    ),
+    "licencia_conducir": Tipo(
+        "Licencia de conducir",
+        "Tarjeta de un gobierno estatal o federal que autoriza a manejar. Dice LICENCIA DE CONDUCIR o LICENCIA PARA "
+        "CONDUCIR y trae la fotografía, el tipo de licencia y su vigencia.",
+    ),
+    "cedula_profesional": Tipo(
+        "Cédula profesional",
+        "Documento de la Dirección General de Profesiones de la SEP que autoriza a ejercer una profesión, en tarjeta o "
+        "en hoja impresa. Dice CÉDULA PROFESIONAL y trae el número de cédula y la profesión.",
+    ),
+    "cartilla_militar": Tipo(
+        "Cartilla militar",
+        "Cartilla de identidad del Servicio Militar Nacional, de la Secretaría de la Defensa Nacional. Trae la "
+        "fotografía, la matrícula y la huella.",
+    ),
+    # Sin una salida para lo desconocido, el modelo mete todo a la fuerza en algún tipo real. La
+    # descripción es neutra a propósito: si suena más atractiva que las demás, se la lleva todo.
+    OTRO: Tipo(
+        "Otro documento",
+        "Documento que no corresponde a ninguno de los otros tipos de esta lista.",
+    ),
+}
+
+_ESQUEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "documentos": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "box_2d": {"type": "ARRAY", "items": {"type": "INTEGER"}, "minItems": 4, "maxItems": 4},
+                    "se_lee": {"type": "BOOLEAN"},
+                    "leyenda": {"type": "STRING"},
+                    "tipo": {"type": "STRING", "enum": list(TIPOS)},
+                },
+                "required": ["box_2d", "se_lee", "leyenda", "tipo"],
+                # Contesta en este orden: primero si se lee, luego qué dice y al final qué es. Sin la
+                # primera pregunta, en una foto borrosa inventaba el título que esperaba encontrar.
+                "propertyOrdering": ["box_2d", "se_lee", "leyenda", "tipo"],
+            },
+        }
+    },
+    "required": ["documentos"],
+}
+
+
+class ErrorClasificar(Exception):
+    """No se pudo clasificar la foto; `str(exc)` dice por qué."""
+
+
+def armar_prompt() -> str:
+    tipos = "\n".join(f"- {clave}: {t.nombre}. {t.descripcion}" for clave, t in TIPOS.items())
+    return f"""Esta es una foto de uno o varios documentos, casi siempre puestos sobre una mesa. Haz la lista de los documentos que se ven y di de qué tipo es cada uno.
+
+Reglas:
+- Un elemento por cada documento físico. Si hay dos del mismo tipo, por ejemplo dos actas de nacimiento, son dos elementos.
+- El frente y el reverso de una misma identificación en la misma hoja son un solo documento. Las hojas engrapadas de un mismo documento también.
+- Una fotocopia o una impresión cuenta igual que el original.
+- Incluye también los que están girados, de cabeza, encimados o cortados por la orilla.
+- No incluyas lo que no es un documento: la mesa, plumas, manos, fólderes vacíos.
+- Decide cada uno por lo que se ve en él, no por los que lo acompañan, y no agregues un documento solo porque suele venir con los otros.
+- Si un documento no es de ninguno de los tipos, es «otro», aunque trate del mismo tema o lo emita la misma institución que uno de ellos.
+- Si no hay ningún documento, deja la lista vacía.
+
+De cada documento:
+- box_2d: el recuadro que lo encierra completo, [ymin, xmin, ymax, xmax] de 0 a 1000.
+- se_lee: si en la foto se alcanzan a leer las palabras impresas en ese documento. Falso si está borroso, aunque se adivine qué es.
+- leyenda: el título o letrero impreso que dice qué documento es, copiado solo si de verdad se lee en la foto. Si está borroso, tapado o cortado, déjala vacía: no la completes con lo que debería decir. Nunca pongas nombres, números ni otros datos de la persona.
+- tipo: uno de los de abajo.
+
+Tipos:
+{tipos}"""
+
+
+def enderezar(contenido: bytes) -> bytes:
+    """La foto derecha, en JPEG y sin pasarse de `LADO_MAXIMO`: así es como se manda.
+
+    El celular suele guardar la foto de lado y anotar aparte cómo girarla (EXIF). Gemini
+    no aplica ese giro: lee bien los documentos, pero los recuadros salen en otro lado.
+    """
+    try:
+        with Image.open(io.BytesIO(contenido)) as original:
+            foto = ImageOps.exif_transpose(original).convert("RGB")
+    except OSError as exc:
+        raise ErrorClasificar("el archivo no es una imagen que se pueda abrir") from exc
+    foto.thumbnail((LADO_MAXIMO, LADO_MAXIMO))
+    salida = io.BytesIO()
+    foto.save(salida, "JPEG", quality=90)
+    return salida.getvalue()
+
+
+# Uno solo para todas las fotos: abrir una conexión por llamada cuesta cerca de un segundo.
+_cliente = httpx.Client(timeout=TIMEOUT_S)
+_credencial = None
+# Renovar la credencial no aguanta dos hilos a la vez: el segundo se lleva un token vacío.
+_candado = threading.Lock()
+
+
+def _del_entorno(variable: str) -> str:
+    valor = os.getenv(variable, "").strip()
+    if not valor:
+        # Se exige en vez de seguir: sin ella, google-auth usa la sesión de `gcloud` de la
+        # laptop y todo parece funcionar, hasta que se corre en un servidor.
+        raise ErrorClasificar(f"falta {variable} en el .env")
+    return valor
+
+
+def _token() -> str:
+    global _credencial
+    _del_entorno("GOOGLE_APPLICATION_CREDENTIALS")
+    with _candado:
+        if _credencial is None:
+            _credencial, _ = default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        if not _credencial.valid:
+            _credencial.refresh(Request())
+        return _credencial.token
+
+
+def _preguntar(cuerpo: dict[str, Any], modelo: str) -> dict[str, Any]:
+    proyecto = _del_entorno("GOOGLE_PROJECT_ID")
+    host = "aiplatform.googleapis.com" if REGION == "global" else f"{REGION}-aiplatform.googleapis.com"
+    url = f"https://{host}/v1/projects/{proyecto}/locations/{REGION}/publishers/google/models/{modelo}:generateContent"
+    # La cuenta de servicio puede ser de otro proyecto: esta cabecera dice en cuál se usa y se cobra.
+    cabeceras = {"Authorization": f"Bearer {_token()}", "x-goog-user-project": proyecto}
+
+    for pausa in (*PAUSAS_REINTENTO_S, None):
+        try:
+            r = _cliente.post(url, headers=cabeceras, json=cuerpo)
+        except httpx.HTTPError as exc:
+            error = f"no se pudo llamar a Gemini ({type(exc).__name__})"
+        else:
+            if r.status_code == 200:
+                return r.json()
+            error = f"Gemini respondió {r.status_code}: {r.text[:300]}"
+            if r.status_code not in (429, 500, 503):
+                break
+        if pausa is not None:
+            time.sleep(pausa)
+    raise ErrorClasificar(error)
+
+
+def _caja(valor: Any) -> list[int] | None:
+    """El recuadro, o `None` si no es uno posible: el documento cuenta igual, solo que no se dibuja."""
+    if not isinstance(valor, list) or len(valor) != 4 or not all(isinstance(v, int) for v in valor):
+        return None
+    ymin, xmin, ymax, xmax = (min(max(v, 0), 1000) for v in valor)
+    return [ymin, xmin, ymax, xmax] if ymin < ymax and xmin < xmax else None
+
+
+def _leer(respuesta: dict[str, Any]) -> list[dict[str, Any]]:
+    candidato = (respuesta.get("candidates") or [{}])[0]
+    fin = candidato.get("finishReason")
+    if fin != "STOP":
+        raise ErrorClasificar(f"Gemini no terminó de contestar ({fin or 'sin respuesta'})")
+    partes = (candidato.get("content") or {}).get("parts") or []
+    texto = "".join(p.get("text", "") for p in partes if not p.get("thought"))
+    try:
+        return [
+            {
+                "tipo": d["tipo"],
+                "nombre": TIPOS[d["tipo"]].nombre,
+                "se_lee": d["se_lee"],
+                "leyenda": " ".join(d["leyenda"].split()),
+                "caja": _caja(d["box_2d"]),
+            }
+            for d in json.loads(texto)["documentos"]
+        ]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ErrorClasificar("Gemini contestó algo que no se pudo leer") from exc
+
+
+def clasificar(contenido: bytes, modelo: str = MODELO) -> dict[str, Any]:
+    """Los documentos que se ven en la foto, o `ErrorClasificar` si no se pudo.
+
+    `{"documentos": [{"tipo", "nombre", "se_lee", "leyenda", "caja"}], "modelo", "tokens"}`.
+    Si `se_lee` es falso, el tipo es una suposición: hay que confirmarlo o pedir otra foto.
+    `caja` es `[ymin, xmin, ymax, xmax]` de 0 a 1000 sobre la foto que devuelve `enderezar`.
+    """
+    foto = base64.b64encode(enderezar(contenido)).decode("ascii")
+    respuesta = _preguntar(
+        {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"inlineData": {"mimeType": "image/jpeg", "data": foto}}, {"text": armar_prompt()}],
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0,
+                "maxOutputTokens": MAX_TOKENS_SALIDA,
+                "responseMimeType": "application/json",
+                "responseSchema": _ESQUEMA,
+            },
+        },
+        modelo,
+    )
+    uso = respuesta.get("usageMetadata") or {}
+    return {
+        "documentos": _leer(respuesta),
+        "modelo": modelo,
+        "tokens": {
+            "entrada": uso.get("promptTokenCount", 0),
+            "salida": uso.get("candidatesTokenCount", 0) + uso.get("thoughtsTokenCount", 0),
+        },
+    }
