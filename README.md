@@ -1,8 +1,8 @@
 # clasificador-seguimiento
 
-Dice qué documentos hay en una foto. Alguien pone varios sobre una mesa, les toma una sola foto, y esto regresa la lista: qué es cada uno y en qué parte de la foto está. Usa Gemini por Vertex AI.
+API que dice qué documentos hay en una foto. Alguien pone varios sobre una mesa, les toma una sola foto, y esto regresa la lista: qué es cada uno y en qué parte de la foto está. No extrae datos ni dice de quién es cada documento.
 
-Por ahora es una prueba desde la terminal. No extrae datos ni dice de quién es cada documento.
+Está hecha con FastAPI y usa Gemini por Vertex AI.
 
 ## Qué reconoce
 
@@ -26,7 +26,53 @@ copy .env.example .env
 
 En `.env` van la ruta a la credencial de Google y el número del proyecto.
 
-## Probar con fotos
+## Correr la API
+
+```powershell
+.venv\Scripts\uvicorn app:app --reload --port 8109
+```
+
+En <http://127.0.0.1:8109/docs> se puede probar desde el navegador. Si al `.env` le falta algo, no arranca y el último renglón dice qué.
+
+- **`GET /health`** contesta `{"status": "ok"}` si el servidor está en línea. No llama a Google.
+- **`POST /clasifica`** recibe la foto en el campo `foto` de un formulario (`multipart/form-data`). Puede ser JPG, PNG, WEBP o HEIC, de hasta 25 MB. Tarda unos segundos.
+
+```powershell
+curl.exe -F "foto=@mesa1.jpg" http://127.0.0.1:8109/clasifica
+```
+
+```json
+{
+  "documentos": [
+    {
+      "tipo": "acta_nacimiento",
+      "nombre": "Acta de nacimiento",
+      "leyenda": "Acta de Nacimiento",
+      "se_lee": true,
+      "confirmar": false,
+      "caja": {"ymin": 75, "xmin": 14, "ymax": 560, "xmax": 311}
+    }
+  ]
+}
+```
+
+- `confirmar`: el tipo es una suposición, porque el documento está borroso, porque no se ve su título o porque el título dice otra cosa. Lo indicado es que alguien lo revise o pedir otra foto.
+- `caja`: en qué parte de la foto está, de 0 a 1000 a lo alto (`ymin`, `ymax`) y a lo ancho (`xmin`, `xmax`).
+
+Cuando no se puede, la respuesta trae el motivo en `detail`:
+
+| Código | Qué pasó |
+|---|---|
+| 400 | El archivo no es una foto que se pueda abrir, o tiene demasiados megapíxeles |
+| 413 | La foto pesa más de 25 MB |
+| 422 | No llegó la foto en el campo `foto` |
+| 502 | Falló el servicio de Google; el detalle queda en el log del servidor |
+
+**No pide llave de acceso.** Con el comando de arriba solo la alcanza esta misma computadora. Antes de ponerla en un servidor hay que agregarle una: cada foto cuesta, y son documentos personales.
+
+## Medir qué tan bien reconoce
+
+Esta prueba no necesita que la API esté corriendo.
 
 1. Pon las fotos en `muestras/` (JPG, PNG, WEBP o HEIC).
 2. Para que compare, escribe en `muestras/esperado.txt` qué trae cada una:
@@ -44,7 +90,7 @@ En `.env` van la ruta a la credencial de Google y el número del proyecto.
 
 Para cada foto dice qué encontró, qué faltó y qué sobró. En `resultados/` deja la foto con los recuadros dibujados. Con `--modelo` se prueba otro modelo.
 
-**«CONFIRMAR»** quiere decir que el tipo es una suposición, porque el documento está borroso, porque no se ve su título o porque el título dice otra cosa. Lo indicado es que alguien lo revise o pedir otra foto.
+**«CONFIRMAR»** es el `confirmar` de la API: el tipo es una suposición.
 
 ## Fotos sintéticas
 

@@ -17,11 +17,13 @@ import os
 import threading
 import time
 import unicodedata
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import httpx
 from dotenv import load_dotenv
 from google.auth import default
+from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request
 from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
@@ -34,6 +36,9 @@ MODELO = os.getenv("GEMINI_MODELO", "gemini-3.5-flash-lite")
 REGION = os.getenv("GEMINI_REGION", "global")
 
 LADO_MAXIMO = 2400
+# Lo que mandan los celulares y WhatsApp. Pillow abre muchos más, pero algunos echan mano de otros
+# programas (un EPS se abre con Ghostscript) y aquí llegan archivos de cualquiera.
+FORMATOS = ("JPEG", "PNG", "WEBP", "HEIF")
 TIMEOUT_S = 60
 # Entre un intento y otro, cuando Google está saturado o falla la red.
 PAUSAS_REINTENTO_S = (1.0, 3.0)
@@ -158,6 +163,10 @@ class ErrorClasificar(Exception):
     """No se pudo clasificar la foto; `str(exc)` dice por qué."""
 
 
+class FotoInvalida(ErrorClasificar):
+    """El problema es la foto y no el servicio: hay que mandar otra."""
+
+
 def armar_prompt() -> str:
     tipos = "\n".join(f"- {clave}: {t.nombre}. {t.descripcion}" for clave, t in TIPOS.items())
     return f"""Esta es una foto de uno o varios documentos, casi siempre puestos sobre una mesa. Haz la lista de los documentos que se ven y di de qué tipo es cada uno.
@@ -182,20 +191,29 @@ Tipos:
 {tipos}"""
 
 
+# Abrir una foto de celular ocupa de 150 a 300 MB por un momento: si llegan muchas juntas, hacen fila.
+_fila = threading.BoundedSemaphore(2)
+
+
 def enderezar(contenido: bytes) -> bytes:
     """La foto derecha, en JPEG y sin pasarse de `LADO_MAXIMO`: así es como se manda.
 
     El celular suele guardar la foto de lado y anotar aparte cómo girarla (EXIF). Gemini
     no aplica ese giro: lee bien los documentos, pero los recuadros salen en otro lado.
     """
-    try:
-        with Image.open(io.BytesIO(contenido)) as original:
-            foto = ImageOps.exif_transpose(original).convert("RGB")
-    except OSError as exc:
-        raise ErrorClasificar("el archivo no es una imagen que se pueda abrir") from exc
-    foto.thumbnail((LADO_MAXIMO, LADO_MAXIMO))
-    salida = io.BytesIO()
-    foto.save(salida, "JPEG", quality=90)
+    with _fila:
+        try:
+            with Image.open(io.BytesIO(contenido), formats=FORMATOS) as original:
+                original.draft("RGB", (LADO_MAXIMO, LADO_MAXIMO))  # un JPEG enorme se abre ya reducido
+                ImageOps.exif_transpose(original, in_place=True)
+                foto = original.convert("RGB")
+        except Image.DecompressionBombError as exc:
+            raise FotoInvalida("La foto tiene demasiados megapíxeles. Hay que mandarla más chica.") from exc
+        except Exception as exc:  # con un archivo roto, Pillow lanza casi cualquier error
+            raise FotoInvalida("El archivo no es una foto que se pueda abrir. Puede ser JPG, PNG, WEBP o HEIC.") from exc
+        foto.thumbnail((LADO_MAXIMO, LADO_MAXIMO))
+        salida = io.BytesIO()
+        foto.save(salida, "JPEG", quality=90)
     return salida.getvalue()
 
 
@@ -215,14 +233,24 @@ def _del_entorno(variable: str) -> str:
     return valor
 
 
+def revisar_configuracion() -> None:
+    """`ErrorClasificar` si al .env le falta algo. No llama a Google: no dice si la credencial sirve."""
+    _del_entorno("GOOGLE_PROJECT_ID")
+    if not Path(_del_entorno("GOOGLE_APPLICATION_CREDENTIALS")).is_file():
+        raise ErrorClasificar("GOOGLE_APPLICATION_CREDENTIALS, en el .env, no apunta a un archivo que exista")
+
+
 def _token() -> str:
     global _credencial
     _del_entorno("GOOGLE_APPLICATION_CREDENTIALS")
     with _candado:
-        if _credencial is None:
-            _credencial, _ = default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-        if not _credencial.valid:
-            _credencial.refresh(Request())
+        try:
+            if _credencial is None:
+                _credencial, _ = default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+            if not _credencial.valid:
+                _credencial.refresh(Request())
+        except GoogleAuthError as exc:
+            raise ErrorClasificar(f"no se pudo entrar a Google con la credencial ({exc})") from exc
         return _credencial.token
 
 
@@ -241,7 +269,7 @@ def _preguntar(cuerpo: dict[str, Any], modelo: str) -> dict[str, Any]:
         else:
             if r.status_code == 200:
                 return r.json()
-            error = f"Gemini respondió {r.status_code}: {r.text[:300]}"
+            error = f"Gemini respondió {r.status_code}: {' '.join(r.text.split())[:300]}"
             if r.status_code not in (429, 500, 503):
                 break
         if pausa is not None:
@@ -249,12 +277,14 @@ def _preguntar(cuerpo: dict[str, Any], modelo: str) -> dict[str, Any]:
     raise ErrorClasificar(error)
 
 
-def _caja(valor: Any) -> list[int] | None:
+def _caja(valor: Any) -> dict[str, int] | None:
     """El recuadro, o `None` si no es uno posible: el documento cuenta igual, solo que no se dibuja."""
     if not isinstance(valor, list) or len(valor) != 4 or not all(isinstance(v, int) for v in valor):
         return None
     ymin, xmin, ymax, xmax = (min(max(v, 0), 1000) for v in valor)
-    return [ymin, xmin, ymax, xmax] if ymin < ymax and xmin < xmax else None
+    if ymin >= ymax or xmin >= xmax:
+        return None
+    return {"ymin": ymin, "xmin": xmin, "ymax": ymax, "xmax": xmax}
 
 
 def sin_acentos(texto: str) -> str:
@@ -292,11 +322,11 @@ def _leer(respuesta: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def clasificar(contenido: bytes, modelo: str = MODELO) -> dict[str, Any]:
-    """Los documentos que se ven en la foto, o `ErrorClasificar` si no se pudo.
+    """Los documentos que se ven en la foto. Si no se pudo, `FotoInvalida` o `ErrorClasificar`.
 
     `{"documentos": [{"tipo", "nombre", "se_lee", "leyenda", "confirmar", "caja"}], "modelo", "tokens"}`.
     Con `confirmar`, el tipo es una suposición: alguien tiene que revisarlo o hay que pedir otra foto.
-    `caja` es `[ymin, xmin, ymax, xmax]` de 0 a 1000 sobre la foto que devuelve `enderezar`.
+    `caja` son `ymin`, `xmin`, `ymax` y `xmax`, de 0 a 1000, sobre la foto que devuelve `enderezar`.
     """
     foto = base64.b64encode(enderezar(contenido)).decode("ascii")
     respuesta = _preguntar(

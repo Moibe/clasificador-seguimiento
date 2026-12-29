@@ -100,11 +100,11 @@ def dibujar(foto: bytes, documentos: list[dict], destino: Path) -> None:
         except OSError:
             letra = ImageFont.load_default(lado // 50)
         for n, d in enumerate(documentos, 1):
-            if not d["caja"]:
+            caja = d["caja"]
+            if not caja:
                 continue
-            ymin, xmin, ymax, xmax = d["caja"]
-            x0, x1 = (x * imagen.width / 1000 for x in (xmin, xmax))
-            y0, y1 = (y * imagen.height / 1000 for y in (ymin, ymax))
+            x0, x1 = (caja[x] * imagen.width / 1000 for x in ("xmin", "xmax"))
+            y0, y1 = (caja[y] * imagen.height / 1000 for y in ("ymin", "ymax"))
             color = COLORES[(n - 1) % len(COLORES)]
             lapiz.rectangle((x0, y0, x1, y1), outline=color, width=max(3, lado // 300))
             etiqueta = f" {n}. {d['nombre']}{' (?)' if d['confirmar'] else ''} "
