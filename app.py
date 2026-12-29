@@ -44,7 +44,11 @@ async def pedir_llave(peticion: Request, seguir):
     if peticion.url.path not in SIN_LLAVE:
         # En bytes: con texto, `compare_digest` truena si alguien manda un acento.
         if not secrets.compare_digest(peticion.headers.get("x-api-key", "").encode(), LLAVE):
-            return JSONResponse({"detail": "Falta la llave de acceso o no es válida. Va en la cabecera X-API-Key."}, 401)
+            detalle = (
+                "Falta la llave de acceso o no es válida. Va en la cabecera X-API-Key; "
+                "en /docs se pone con el botón «Authorize», arriba a la derecha."
+            )
+            return JSONResponse({"detail": detalle}, 401)
     return await seguir(peticion)
 
 
