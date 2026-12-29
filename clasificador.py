@@ -224,7 +224,7 @@ _credencial = None
 _candado = threading.Lock()
 
 
-def _del_entorno(variable: str) -> str:
+def del_entorno(variable: str) -> str:
     valor = os.getenv(variable, "").strip()
     if not valor:
         # Se exige en vez de seguir: sin ella, google-auth usa la sesión de `gcloud` de la
@@ -235,14 +235,14 @@ def _del_entorno(variable: str) -> str:
 
 def revisar_configuracion() -> None:
     """`ErrorClasificar` si al .env le falta algo. No llama a Google: no dice si la credencial sirve."""
-    _del_entorno("GOOGLE_PROJECT_ID")
-    if not Path(_del_entorno("GOOGLE_APPLICATION_CREDENTIALS")).is_file():
+    del_entorno("GOOGLE_PROJECT_ID")
+    if not Path(del_entorno("GOOGLE_APPLICATION_CREDENTIALS")).is_file():
         raise ErrorClasificar("GOOGLE_APPLICATION_CREDENTIALS, en el .env, no apunta a un archivo que exista")
 
 
 def _token() -> str:
     global _credencial
-    _del_entorno("GOOGLE_APPLICATION_CREDENTIALS")
+    del_entorno("GOOGLE_APPLICATION_CREDENTIALS")
     with _candado:
         try:
             if _credencial is None:
@@ -255,7 +255,7 @@ def _token() -> str:
 
 
 def _preguntar(cuerpo: dict[str, Any], modelo: str) -> dict[str, Any]:
-    proyecto = _del_entorno("GOOGLE_PROJECT_ID")
+    proyecto = del_entorno("GOOGLE_PROJECT_ID")
     host = "aiplatform.googleapis.com" if REGION == "global" else f"{REGION}-aiplatform.googleapis.com"
     url = f"https://{host}/v1/projects/{proyecto}/locations/{REGION}/publishers/google/models/{modelo}:generateContent"
     # La cuenta de servicio puede ser de otro proyecto: esta cabecera dice en cuál se usa y se cobra.

@@ -24,7 +24,7 @@ python -m venv .venv
 copy .env.example .env
 ```
 
-En `.env` van la ruta a la credencial de Google y el número del proyecto.
+En `.env` van la ruta a la credencial de Google, el número del proyecto y `API_KEY`, la llave de acceso de la API: la inventas tú, y ahí mismo dice cómo crear una.
 
 ## Correr la API
 
@@ -32,13 +32,13 @@ En `.env` van la ruta a la credencial de Google y el número del proyecto.
 .venv\Scripts\uvicorn app:app --reload --port 8109
 ```
 
-En <http://127.0.0.1:8109/docs> se puede probar desde el navegador. Si al `.env` le falta algo, no arranca y el último renglón dice qué.
+En <http://127.0.0.1:8109/docs> se puede probar desde el navegador: primero «Authorize», con la `API_KEY` del `.env`. Si al `.env` le falta algo, no arranca y el último renglón dice qué.
 
-- **`GET /health`** contesta `{"status": "ok"}` si el servidor está en línea. No llama a Google.
-- **`POST /clasifica`** recibe la foto en el campo `foto` de un formulario (`multipart/form-data`). Puede ser JPG, PNG, WEBP o HEIC, de hasta 25 MB. Tarda unos segundos.
+- **`GET /health`** contesta `{"status": "ok"}` si el servidor está en línea. No pide llave ni llama a Google.
+- **`POST /clasifica`** pide la llave en la cabecera `X-API-Key` y recibe la foto en el campo `foto` de un formulario (`multipart/form-data`). Puede ser JPG, PNG, WEBP o HEIC, de hasta 25 MB. Tarda unos segundos.
 
 ```powershell
-curl.exe -F "foto=@mesa1.jpg" http://127.0.0.1:8109/clasifica
+curl.exe -H "X-API-Key: LA_LLAVE" -F "foto=@mesa1.jpg" http://127.0.0.1:8109/clasifica
 ```
 
 ```json
@@ -64,11 +64,12 @@ Cuando no se puede, la respuesta trae el motivo en `detail`:
 | Código | Qué pasó |
 |---|---|
 | 400 | El archivo no es una foto que se pueda abrir, o tiene demasiados megapíxeles |
+| 401 | Falta la llave o no es válida |
 | 413 | La foto pesa más de 25 MB |
 | 422 | No llegó la foto en el campo `foto` |
 | 502 | Falló el servicio de Google; el detalle queda en el log del servidor |
 
-**No pide llave de acceso.** Con el comando de arriba solo la alcanza esta misma computadora. Antes de ponerla en un servidor hay que agregarle una: cada foto cuesta, y son documentos personales.
+Con el comando de arriba solo la alcanza esta misma computadora. En un servidor va con `--host 0.0.0.0`, sin `--reload` y con su propia `API_KEY`.
 
 ## Medir qué tan bien reconoce
 

@@ -5,10 +5,13 @@
 En /docs se puede probar desde el navegador.
 """
 import logging
+import secrets
 import time
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, Security, UploadFile
+from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
 import clasificador as cl
@@ -22,11 +25,27 @@ log = logging.getLogger(__name__)
 
 # Sin su configuración fallaría con todas las fotos y /health diría que está bien: mejor que no arranque.
 cl.revisar_configuracion()
+# Se exige siempre, también en la laptop: así no puede quedar abierta en un servidor por un descuido.
+LLAVE = cl.del_entorno("API_KEY").encode()
+# Lo que se ve sin llave. Todo lo demás la pide, incluido lo que se agregue después.
+SIN_LLAVE = {"/health", "/docs", "/openapi.json"}
 
 app = FastAPI(
     title="Clasificador de documentos",
     description="Dice qué documentos hay en una foto de varios puestos sobre una mesa. No extrae sus datos.",
+    # Que la llave puesta en «Authorize» sobreviva a recargar /docs.
+    swagger_ui_parameters={"persistAuthorization": True},
 )
+
+
+@app.middleware("http")
+async def pedir_llave(peticion: Request, seguir):
+    """Aquí y no en el endpoint, porque FastAPI recibe el archivo completo antes de llegar a él."""
+    if peticion.url.path not in SIN_LLAVE:
+        # En bytes: con texto, `compare_digest` truena si alguien manda un acento.
+        if not secrets.compare_digest(peticion.headers.get("x-api-key", "").encode(), LLAVE):
+            return JSONResponse({"detail": "Falta la llave de acceso o no es válida. Va en la cabecera X-API-Key."}, 401)
+    return await seguir(peticion)
 
 
 class Caja(BaseModel):
@@ -89,9 +108,12 @@ EJEMPLO = {
     "/clasifica",
     tags=["Clasificador"],
     summary="Qué documentos hay en una foto",
+    # Solo para que /docs muestre «Authorize»: quien la revisa es `pedir_llave`.
+    dependencies=[Security(APIKeyHeader(name="X-API-Key", auto_error=False))],
     responses={
         200: {"description": "Los documentos que se ven.", "content": {"application/json": {"example": EJEMPLO}}},
         400: {"description": "El archivo no es una foto que se pueda abrir, o tiene demasiados megapíxeles."},
+        401: {"description": "Falta la llave de acceso o no es válida. Va en la cabecera `X-API-Key`."},
         413: {"description": f"La foto pesa más de {LIMITE_MB} MB."},
         422: {"description": "No llegó la foto: va en el campo `foto` de un formulario (`multipart/form-data`)."},
         502: {"description": "Falló el servicio de Google que lee la foto."},
