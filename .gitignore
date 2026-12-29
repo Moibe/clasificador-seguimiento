@@ -1,13 +1,25 @@
 # Fotos de documentos y lo que sale de ellas: nunca al repo, que es público.
 /muestras/
 /resultados/
-*.jpg
-*.jpeg
-*.png
-*.webp
-*.heic
-*.heif
-*.pdf
+
+# Y si una foto cae en cualquier otra carpeta, tampoco. Van con mayúsculas y minúsculas porque
+# los celulares guardan IMG_1234.HEIC o .JPG, y fuera de Windows git sí las distingue.
+# Si algún día la app lleva un logo o un ícono, se agrega aquí su excepción: !ruta/logo.png
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[jJ][fF][iI][fF]
+*.[pP][nN][gG]
+*.[wW][eE][bB][pP]
+*.[hH][eE][iI][cC]
+*.[hH][eE][iI][fF]
+*.[aA][vV][iI][fF]
+*.[tT][iI][fF]
+*.[tT][iI][fF][fF]
+*.[bB][mM][pP]
+*.[gG][iI][fF]
+*.[dD][nN][gG]
+*.[pP][dD][fF]
+*.[zZ][iI][pP]
 
 # Credenciales
 .env
