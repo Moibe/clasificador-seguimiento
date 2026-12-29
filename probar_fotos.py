@@ -2,6 +2,7 @@
 
     python probar_fotos.py                            todas las de muestras/
     python probar_fotos.py mesa1.jpg otra.jpg         solo esas
+    python probar_fotos.py muestras/sinteticas        las de esa carpeta
     python probar_fotos.py --modelo gemini-3.5-flash  con otro modelo
 
 Si en la carpeta de las fotos hay un `esperado.txt`, compara y dice qué faltó y qué sobró:
@@ -15,7 +16,6 @@ import argparse
 import io
 import sys
 import time
-import unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -27,7 +27,7 @@ import clasificador as cl
 AQUI = Path(__file__).parent
 MUESTRAS = AQUI / "muestras"
 RESULTADOS = AQUI / "resultados"
-EXTENSIONES = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
+EXTENSIONES = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".heic", ".heif"}
 # Cuántas fotos se mandan a la vez: acorta la prueba sin acercarse a la cuota de Google.
 A_LA_VEZ = 8
 COLORES = ("#e11d48", "#2563eb", "#16a34a", "#d97706", "#7c3aed", "#0891b2")
@@ -49,8 +49,7 @@ ALIAS = {
 
 def _clave(texto: str) -> str:
     """Sin acentos, sin mayúsculas y sin signos, para comparar nombres escritos a mano."""
-    sin_acentos = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode()
-    return " ".join("".join(c if c.isalnum() else " " for c in sin_acentos.lower()).split())
+    return " ".join("".join(c if c.isalnum() else " " for c in cl.sin_acentos(texto)).split())
 
 
 _POR_NOMBRE = {
@@ -108,7 +107,7 @@ def dibujar(foto: bytes, documentos: list[dict], destino: Path) -> None:
             y0, y1 = (y * imagen.height / 1000 for y in (ymin, ymax))
             color = COLORES[(n - 1) % len(COLORES)]
             lapiz.rectangle((x0, y0, x1, y1), outline=color, width=max(3, lado // 300))
-            etiqueta = f" {n}. {d['nombre']}{'' if d['se_lee'] else ' (?)'} "
+            etiqueta = f" {n}. {d['nombre']}{' (?)' if d['confirmar'] else ''} "
             lapiz.rectangle(lapiz.textbbox((x0, y0), etiqueta, font=letra), fill=color)
             lapiz.text((x0, y0), etiqueta, font=letra, fill="white")
         imagen.save(destino, quality=88)
@@ -128,19 +127,21 @@ def procesar(ruta: Path, modelo: str) -> dict:
 def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     opciones = argparse.ArgumentParser(description="Prueba el clasificador con fotos.")
-    opciones.add_argument("fotos", nargs="*", type=Path, help="por omisión, todas las de muestras/")
+    opciones.add_argument("fotos", nargs="*", type=Path, help="fotos o carpetas; por omisión, muestras/")
     opciones.add_argument("--modelo", default=cl.MODELO)
     args = opciones.parse_args()
 
     MUESTRAS.mkdir(exist_ok=True)
     RESULTADOS.mkdir(exist_ok=True)
-    fotos = args.fotos or sorted(f for f in MUESTRAS.iterdir() if f.suffix.lower() in EXTENSIONES)
+    fotos = []
+    for ruta in args.fotos or [MUESTRAS]:
+        fotos += sorted(f for f in ruta.iterdir() if f.suffix.lower() in EXTENSIONES) if ruta.is_dir() else [ruta]
     if not fotos:
-        print(f"No hay fotos. Pon algunas en {MUESTRAS}")
+        print(f"No hay fotos. Pon algunas en {MUESTRAS}, o genera unas de prueba: python sinteticas/generar.py")
         return 1
     esperados = {carpeta: leer_esperado(carpeta) for carpeta in {f.parent for f in fotos}}
 
-    fallas, perfectas, comparadas, tokens = 0, 0, 0, Counter()
+    fallas, perfectas, comparadas, sin_aviso, tokens = 0, 0, 0, 0, Counter()
     acerto, falto, sobro = Counter(), Counter(), Counter()
     with ThreadPoolExecutor(A_LA_VEZ) as hilos:
         for foto, r in zip(fotos, hilos.map(lambda f: procesar(f, args.modelo), fotos)):
@@ -151,7 +152,7 @@ def main() -> int:
             tokens.update(r["tokens"])
             print(f"\n{foto.name}  ({r['segundos']:.1f} s)")
             for n, d in enumerate(r["documentos"], 1):
-                duda = "" if d["se_lee"] else "  (no se lee bien: confirmar)"
+                duda = "" if not d["confirmar"] else "  (CONFIRMAR: su título no se ve o dice otra cosa)" if d["se_lee"] else "  (CONFIRMAR: no se lee bien)"
                 leyenda = f"  «{d['leyenda']}»" if d["leyenda"] else ""
                 print(f"  {n}. {d['nombre']}{duda}{leyenda}")
             if not r["documentos"]:
@@ -165,6 +166,7 @@ def main() -> int:
             acerto += bien
             falto += faltan
             sobro += sobran
+            sin_aviso += (sobran - Counter(d["tipo"] for d in r["documentos"] if d["confirmar"])).total()
             detalle = [f"faltó {_nombres(faltan)}"] * bool(faltan) + [f"sobró {_nombres(sobran)}"] * bool(sobran)
             print(f"  -> {'; '.join(detalle) if detalle else 'todo bien'}")
 
@@ -172,7 +174,7 @@ def main() -> int:
     print(f"Tokens: {tokens['entrada']} de entrada, {tokens['salida']} de salida")
     if comparadas:
         print(f"Fotos sin ningún error: {perfectas} de {comparadas}")
-        print(f"Documentos reconocidos: {acerto.total()} de {(acerto + falto).total()}; de más: {sobro.total()}")
+        print(f"Documentos reconocidos: {acerto.total()} de {(acerto + falto).total()}; equivocados: {sobro.total()}, de ellos {sin_aviso} sin avisar")
         for tipo in cl.TIPOS:
             total = acerto[tipo] + falto[tipo]
             if total or sobro[tipo]:
